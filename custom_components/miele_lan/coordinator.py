@@ -83,6 +83,10 @@ WLAN_REFRESH_INTERVAL = 300  # seconds — RSSI/signal-percentage drift slowly;
                              # 5-minute cadence keeps values roughly current.
 DEVICE_CONTEXT_REFRESH_INTERVAL = 600  # seconds — TwinDos fill level and wash2dry
                                        # state evolve on a per-cycle timescale.
+# Average power is derived from pairs of device-context energy readings. Keep
+# the last interval visible briefly, but never leave it looking live when the
+# appliance has stopped supplying fresh readings.
+AVERAGE_POWER_STALE_AFTER = DEVICE_CONTEXT_REFRESH_INTERVAL * 2
 DEVICE_CONTEXT_MAX_MISS_CYCLES = 3  # consecutive poll cycles allowed to end
                                     # without a 200 (500 after wake, or a
                                     # fetch failure) before the leaf is
@@ -272,6 +276,10 @@ class MieleLanCoordinator(DataUpdateCoordinator[MieleLanData]):
         self._device_context_answered = False
         self._device_context_fresh = False
         self._device_context_tried = False
+        # (current_energy_wh, monotonic timestamp) used for interval-average
+        # power. Deliberately not restored: a value spanning an HA restart
+        # would cover an unknown period of appliance activity.
+        self._average_power_sample: tuple[int, float] | None = None
         self._program_list_leaf = LeafState()
         self._dryer_options_leaf = LeafState()
         # (ProgramID, DryingStep) of the last 2/1574 attempt; None when there
@@ -857,11 +865,48 @@ class MieleLanCoordinator(DataUpdateCoordinator[MieleLanData]):
         self._device_context_answered = True
         self._device_context_fresh = True
         try:
-            self._data.device_context = parse_global_device_context(body)
+            context = parse_global_device_context(body)
+            self._update_average_power(context, time.monotonic())
+            self._data.device_context = context
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("[%s] DOP2 2/1585 parse failed: %s", self.fab, err)
             return
         self._data.door_state = self._data.device_context.get("door_state")
+
+    def _update_average_power(self, context: dict[str, Any], now: float) -> None:
+        """Derive watts between two current-programme energy readings.
+
+        The first reading only establishes a baseline. A lower counter is a
+        programme reset: establish a new baseline rather than emit negative
+        power. A zero or stale baseline is also discarded, so time between two
+        programmes cannot become a tiny apparent average. Equal or rising
+        nonzero values are valid, including a genuine 0 W interval. The
+        timestamp is monotonic and used only for staleness.
+        """
+        energy_wh = context.get("current_energy_wh")
+        previous = getattr(self, "_average_power_sample", None)
+        valid = isinstance(energy_wh, int) and not isinstance(energy_wh, bool)
+        self._average_power_sample = (energy_wh, now) if valid else None
+
+        power_w = None
+        period_s = None
+        calculated_at = None
+        if valid and previous is not None:
+            previous_wh, previous_at = previous
+            period_s = now - previous_at
+            if (
+                0 < period_s <= AVERAGE_POWER_STALE_AFTER
+                and previous_wh > 0
+                and energy_wh >= previous_wh
+            ):
+                power_w = round((energy_wh - previous_wh) * 3600 / period_s, 1)
+                calculated_at = now
+            else:
+                period_s = None
+
+        context["average_power_w"] = power_w
+        context["average_power_period_s"] = period_s
+        context["average_power_calculated_at"] = calculated_at
 
     async def _maybe_fetch_program_list(self) -> None:
         """Read the programme list (DOP2 2/1584) once per HA run, where

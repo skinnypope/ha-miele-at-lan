@@ -224,7 +224,11 @@ async def test_a_dryer_gets_no_water_total_from_the_registry(setup) -> None:
 async def test_other_late_entities_are_not_created_from_the_registry(setup, device_type) -> None:
     others = [
         d.description.key for d in sensor_mod.DEVICE_CONTEXT_SENSORS
-        if d.description.key not in (*sensor_mod.LIFETIME_TOTALS, *sensor_mod.DOP2_CONSUMPTION_KEYS)
+        if d.description.key not in (
+            *sensor_mod.LIFETIME_TOTALS,
+            *sensor_mod.DOP2_CONSUMPTION_KEYS,
+            sensor_mod.AVERAGE_POWER,
+        )
     ]
     others.remove("energy_forecast")
     others.remove("water_forecast")
